@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from intervals import replay_intervals
+from intervals import optimal_side_scale, replay_intervals
 
 
 class IntervalReplayTests(unittest.TestCase):
@@ -24,6 +24,25 @@ class IntervalReplayTests(unittest.TestCase):
     def test_missing_candidate_leads_raise(self):
         with self.assertRaises(ValueError):
             replay_intervals(np.zeros((12, 9)), np.zeros((10, 9)))
+
+    def test_scale_agrees_with_exhaustive_pinball_at_all_observed_knots(self):
+        truth = np.array([-3., -2., -1., 1., 2., 3.])
+        weight = np.array([1., 2., 0., 9., 2., 1.])
+        for direction in (-1, 1):
+            tau = np.array([.2, .4]) if direction < 0 else np.array([.6, .8])
+            offsets = direction * np.array([[1., 2.], [2., 1.], [1., 1.], [3., 2.], [1., 2.], [2., 3.]])
+            low, high = np.exp(-.5), np.exp(.5)
+            knots = np.r_[low, np.clip((truth[:, None] / offsets).ravel(), low, high), high]
+
+            def loss(scale):
+                residual = truth[:, None] - scale * offsets
+                return np.sum(weight[:, None] * np.maximum(tau * residual, (tau - 1) * residual))
+
+            optimum = optimal_side_scale(truth, offsets, tau, weight)
+            self.assertAlmostEqual(loss(optimum), min(map(loss, knots)))
+
+    def test_non_identified_scale_keeps_identity(self):
+        self.assertEqual(optimal_side_scale([1., np.nan], [[0.], [3.]], [.8], [1., 1.]), 1)
 
 
 if __name__ == "__main__":

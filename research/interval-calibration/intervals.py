@@ -26,3 +26,27 @@ def replay_intervals(baseline, candidate, *, first=0, stop=512):
     band[...] = middle[..., None] + offset
     band[..., 4] = middle
     return result
+
+
+def optimal_side_scale(residual, offsets, quantiles, point_weight, *, log_bound=0.5):
+    """Minimize weighted pinball for one positive multiplier within the given log bound.
+
+    Residual is observed minus median. Offsets are forecast quantiles minus that median.
+    The final axis is quantile, and per-observation or per-lead weights are supplied separately.
+    An unidentified multiplier (zero offsets at all scored positions) returns identity.
+    """
+    error = np.asarray(residual, dtype=np.float64)[..., None]
+    distance = np.asarray(offsets, dtype=np.float64)
+    tau = np.broadcast_to(quantiles, distance.shape)
+    weights = np.asarray(point_weight, dtype=np.float64)[..., None] * np.abs(distance)
+    valid = (weights > 0) & np.isfinite(error) & np.isfinite(distance)
+    if not valid.any():
+        return 1.0
+    ratio = np.divide(error, distance, out=np.zeros_like(distance), where=valid)[valid]
+    weights = weights[valid]
+    effective_tau = np.where(distance[valid] > 0, tau[valid], 1 - tau[valid])
+    order = np.argsort(ratio, kind="stable")
+    cutoff = np.dot(weights, effective_tau)
+    index = np.searchsorted(np.cumsum(weights[order]), cutoff, side="left")
+    optimum = ratio[order[min(index, len(order) - 1)]]
+    return float(np.clip(optimum, np.exp(-log_bound), np.exp(log_bound)))
