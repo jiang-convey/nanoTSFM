@@ -21,6 +21,8 @@ PHASE_SLOTS = 4  # TinyCast's K: a series can hold a daily and a weekly period t
 PHASE_ALPHA = 0.05  # TinyCast's Fisher test level, Bonferroni-corrected across bins
 LIST_FIELDS = ("polyphase_forecast_strides",)
 LOCKED_HISTORY_BATCH_ROWS = 8
+MIDDLE_TIME_BLOCK_INDEX = 5
+MIDDLE_TIME_MIXERS = ("attention", "gru")
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,7 @@ class ModelConfig:
     # Forecast-time options; they change forecast(), never the weights or training.
     flip_symmetric: bool = False  # average f(x) with -f(-x), quantile order reversed
     clamp_positive: bool = False  # no quantile below 0 when the observed history is >= 0
+    middle_time_mixer: str = "attention"  # change only the sixth time block's attention residual
 
     def __post_init__(self):
         # Lists, as config.json holds them, so that asdict(config) equals the recorded config.
@@ -89,6 +92,10 @@ class ModelConfig:
             raise ValueError("infer_locked_history requires period-locked strides and inference views")
         if type(self.phase_tokens) is not bool:
             raise ValueError("phase_tokens must be true or false")
+        if self.middle_time_mixer not in MIDDLE_TIME_MIXERS:
+            raise ValueError(f"middle_time_mixer must be one of {MIDDLE_TIME_MIXERS}")
+        if self.middle_time_mixer != "attention" and self.layers <= MIDDLE_TIME_BLOCK_INDEX:
+            raise ValueError("Changing the sixth time block requires at least six time blocks")
 
 
 def network_config(config: ModelConfig) -> ModelConfig:
@@ -159,6 +166,23 @@ def rotate(x: torch.Tensor) -> torch.Tensor:
     return torch.cat([first * cos - second * sin, first * sin + second * cos], dim=-1)
 
 
+class CausalGRU(nn.Module):
+    """Run one unidirectional GRU over each variate's chronological patch stream."""
+
+    def __init__(self, width: int):
+        super().__init__()
+        hidden = 2 * width // 3
+        self.gru = nn.GRU(width, hidden, batch_first=True)
+        self.out = nn.Linear(hidden, width, bias=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # cuDNN uses full-precision recurrent weights. A fresh zero state per row keeps
+        # windows and variates independent, including packed rows of missing patches.
+        with torch.autocast(x.device.type, enabled=False):
+            state, _ = self.gru(x.to(self.gru.weight_ih_l0.dtype))
+        return self.out(state)
+
+
 class Block(nn.Module):
     def __init__(self, config: ModelConfig, causal: bool):
         super().__init__()
@@ -166,6 +190,7 @@ class Block(nn.Module):
         self.attention_norm = nn.RMSNorm(config.width)
         self.qkv = nn.Linear(config.width, 3 * config.width, bias=False)
         self.out = nn.Linear(config.width, config.width, bias=False)
+        self.time_mixer = None
         self.mlp_norm = nn.RMSNorm(config.width)
         self.mlp = nn.Sequential(
             nn.Linear(config.width, 4 * config.width),
@@ -175,8 +200,12 @@ class Block(nn.Module):
         )
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+        if self.time_mixer is not None:
+            x = x + self.time_mixer(self.attention_norm(x))
+            return x + self.mlp(self.mlp_norm(x))
         n, s, width = x.shape
-        q, k, v = self.qkv(self.attention_norm(x)).view(n, s, 3, self.heads, -1).unbind(2)
+        normalized = self.attention_norm(x)
+        q, k, v = self.qkv(normalized).view(n, s, 3, self.heads, -1).unbind(2)
         q, k, v = (t.transpose(1, 2) for t in (q, k, v))
         if self.causal:
             q, k = rotate(q), rotate(k)
@@ -207,6 +236,14 @@ class NanoTSFM(nn.Module):
         self.head = nn.Linear(config.width, patch * len(QUANTILES))
         if config.phase_tokens:  # starts at zero and draws no random numbers
             self.phase_link = nn.Parameter(torch.zeros(2 * PHASE_SLOTS, config.width))
+        if config.middle_time_mixer != "attention":
+            middle = self.time_blocks[MIDDLE_TIME_BLOCK_INDEX]
+            # Keep the parent's initialization of every shared tensor and the training RNG.
+            device = middle.qkv.weight.device
+            devices = [device.index] if device.type == "cuda" else []
+            with torch.random.fork_rng(devices=devices):
+                middle.time_mixer = CausalGRU(config.width)
+                del middle.qkv, middle.out
 
     def next_patch(
         self, values: torch.Tensor, series_ids: torch.Tensor, *, phase_context: int | None = None
@@ -239,6 +276,7 @@ class NanoTSFM(nn.Module):
             phase = torch.cat([angle.sin() * found, angle.cos() * found], -1).float()
             x = x + phase @ self.phase_link
 
+        # Time mixers see one chronological patch stream per variate, including missing tokens.
         x = x.reshape(batch * variates, patches, -1)
         for block in self.time_blocks:
             x = block(x)
